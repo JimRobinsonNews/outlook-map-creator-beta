@@ -18,18 +18,11 @@ node server.js          # http://localhost:8080  (Node 18+, no npm install neede
 
 ## Connect to Meteomatics
 
-Set the OAuth client details before starting the server:
-
-```bash
-export METEOMATICS_OAUTH_CLIENT_ID=...
-export METEOMATICS_OAUTH_AUTHORIZE_URL=...
-export METEOMATICS_OAUTH_TOKEN_URL=...
-export METEOMATICS_OAUTH_CLIENT_SECRET=...        # optional for public clients
-export METEOMATICS_OAUTH_REDIRECT_URI=http://localhost:8080/auth/callback
-node server.js
-```
-
-Never commit these values. The browser calls `/api/...`, and the server adds the bearer token and forwards to `api.meteomatics.com`.
+No setup needed. The button signs in through the Meteomatics MCP server's OAuth
+(`mcp.meteomatics.com`: dynamic client registration, authorization code + PKCE, scope `weather:read`).
+Users log in with their Meteomatics MCP credentials; the token stays on the server and the browser calls
+`POST /mcp`, which the server forwards (JSON-RPC `tools/call`) with the bearer token.
+Optional: `PORT`, `METEOMATICS_OAUTH_REDIRECT_URI`, `METEOMATICS_MCP_BASE`.
 
 ## Wiring real seasonal data
 
