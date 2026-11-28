@@ -22,12 +22,18 @@ const THEMES = {
   light: { bg: '#ffffff', land: '#ffffff', border: '#5a5f66', ink: '#0b0d10', muted: '#4b5563', halo: '#ffffff', swatchEdge: '#8a9099' },
   dark:  { bg: '#0d1117', land: '#1a212b', border: '#6f7b8c', ink: '#eef1f5', muted: '#a3adbb', halo: '#0d1117', swatchEdge: '#5b6676' },
 };
-const SEASONS = [
-  { id: 'DJF', label: 'Dec-Jan-Feb 2026-27' },
-  { id: 'JFM', label: 'Jan-Feb-Mar 2027' },
-  { id: 'FMA', label: 'Feb-Mar-Apr 2027' },
-  { id: 'MAM', label: 'Mar-Apr-May 2027' },
-];
+const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const SEASONS = (() => {            // next four 3-month windows, starting next month
+  const now = new Date(), out = [];
+  for (let i = 1; i <= 4; i++) {
+    const y = now.getUTCFullYear(), m0 = now.getUTCMonth() + i, start = new Date(Date.UTC(y, m0, 1)), end = new Date(Date.UTC(y, m0 + 3, 0, 12));
+    const ms = [0, 1, 2].map(k => MON[(start.getUTCMonth() + k) % 12]), y2 = end.getUTCFullYear();
+    out.push({ id: ms.join('').toUpperCase() + start.getUTCFullYear(), label: `${ms.join('-')} ${start.getUTCFullYear() === y2 ? y2 : start.getUTCFullYear() + '-' + String(y2).slice(2)}`,
+      start: new Date(start.getTime() + 12 * 3600e3), end });
+  }
+  return out;
+})();
+const seasonWindow = id => SEASONS.find(s => s.id === id);
 
 const state = { variable: 'temp', season: SEASONS[0].id, theme: 'light', source: 'demo', realFields: {} };
 const $ = s => document.querySelector(s);
@@ -74,49 +80,102 @@ const DEMO = {                                // synthetic – shaped like a typ
 };
 function demoField(variable) { return DEMO[variable]; }
 
-/* Meteomatics adapter. Fetches a regular lon/lat grid through the authenticated /api proxy and
- * returns a smooth field. The query below is a CONFIG POINT: set the parameter names/model to the
- * seasonal product on your Meteomatics plan (see README). Expected response: Meteomatics grid JSON
- * (data[].coordinates[].dates[].value), where value = signed % (above positive, below negative). */
-const MM = {
-  grid: { latN: 72, latS: 18, lonW: -170, lonE: -64, res: 1 },
-  query: (variable, season) => `/api/2026-12-01T00:00:00Z/${variable === 'temp' ? 't_2m:C' : 'precip_24h:mm'}/` +
-         `{latN},{lonW}_{latS},{lonE}:{res},{res}/json`,   // placeholder – replace with seasonal outlook parameter
-};
-async function loadMeteomaticsField(variable, season) {
-  const g = MM.grid;
-  const url = MM.query(variable, season).replace('{latN}', g.latN).replace('{latS}', g.latS)
-    .replace('{lonW}', g.lonW).replace('{lonE}', g.lonE).replaceAll('{res}', g.res);
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`Meteomatics ${r.status}`);
-  const j = await r.json();
-  const pts = j.data[0].coordinates;
-  const nx = Math.round((g.lonE - g.lonW) / g.res) + 1, ny = Math.round((g.latN - g.latS) / g.res) + 1;
-  const vals = new Float32Array(nx * ny);
-  for (const c of pts) {
-    const ix = Math.round((c.lon - g.lonW) / g.res), iy = Math.round((g.latN - c.lat) / g.res);
-    vals[iy * nx + ix] = c.dates[0].value;
+/* Meteomatics adapter (experimental): "anomaly from mix".
+ * The account exposes no seasonal ensemble, so the outlook is derived from the `mix` model:
+ *   forecast = mean of t_2m / precip_24h sampled every 3 days over the season (12 UTC)
+ *   climate  = the same samples for CLIMO_YEARS past seasons (mean and standard deviation per point)
+ *   anomaly z = (forecast - mean) / sd  ->  tercile probabilities under a normal assumption,
+ *   with the forecast shift damped by SKILL (we don't claim more skill than we have).
+ * Output is the same signed-percent field the demo uses, interpolated smoothly between grid points. */
+const MM = { stepLat: 2, stepLon: 2.5, batch: 60, climoYears: [1991, 1994, 1997, 2000, 2003, 2006, 2009, 2012, 2015, 2018], skill: 0.4, zMax: 2.5, equalBelow: 38, radiusKm: 300 };
+const PARAM = { temp: 't_2m:C', precip: 'precip_24h:mm' };
+let gridPts = null;
+function gridPoints() {
+  if (gridPts) return gridPts;
+  gridPts = [];
+  const lw = W / LOW;
+  for (let lat = 19; lat <= 71; lat += MM.stepLat) for (let lon = -168; lon <= -66; lon += MM.stepLon) {
+    const p = projection([lon, lat]); if (!p) continue;
+    const x = Math.round(p[0] / LOW), y = Math.round(p[1] / LOW);
+    if (x >= 0 && x < lw && y >= 0 && y < H / LOW && landMask[y * lw + x]) gridPts.push({ lat, lon });
   }
-  return gridField(vals, nx, ny, g, 1.5);
+  return gridPts;
 }
-function gridField(vals, nx, ny, g, blurSigma) {
-  const v = blurSigma ? gaussBlur(vals, nx, ny, blurSigma) : vals;
+const iso = d => d.toISOString().replace('.000Z', 'Z');
+async function mcpCall(name, args, tries = 3) {
+  for (let attempt = 1; ; attempt++) {
+    const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 30000);
+    try {
+      const r = await fetch('/mcp', { method: 'POST', signal: ac.signal, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+      if (r.status === 401) throw Object.assign(new Error('Not connected to Meteomatics'), { fatal: true });
+      const j = await r.json(), text = j.result && j.result.content && j.result.content[0] && j.result.content[0].text;
+      if (!text) throw new Error('MCP error: ' + JSON.stringify(j.error || j).slice(0, 160));
+      let d; try { d = JSON.parse(text); } catch { throw Object.assign(new Error(text.slice(0, 160)), { fatal: true }); }
+      if (d.status === 'ERROR' || !d.data) throw Object.assign(new Error(d.message || 'Meteomatics error'), { fatal: true });
+      return d.data[0].coordinates.map(c => c.dates.map(x => x.value));
+    } catch (e) {
+      if (e.fatal || attempt >= tries) throw e;           // timeouts / transient errors: retry
+    } finally { clearTimeout(timer); }
+  }
+}
+// mean over the season's samples for every grid point (batched, a few in parallel)
+async function seasonMeans(pts, param, start, end) {
+  const out = new Array(pts.length), jobs = [];
+  for (let i = 0; i < pts.length; i += MM.batch) jobs.push(i);
+  let next = 0;
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (next < jobs.length) {
+      const i = jobs[next++], slice = pts.slice(i, i + MM.batch);
+      const rows = await mcpCall('get_weather_for_locations', { locations: slice.map((p, k) => ({ name: 'p' + (i + k), lat: p.lat, lon: p.lon })),
+        parameters: param, model: 'mix', starttime: iso(start), endtime: iso(end), interval: 'P3D' });
+      rows.forEach((v, k) => { out[i + k] = v.length ? v.reduce((a, b) => a + b, 0) / v.length : NaN; });
+    }
+  }));
+  return out;
+}
+const phi = z => { const t = 1 / (1 + 0.2316419 * Math.abs(z)), d = 0.3989423 * Math.exp(-z * z / 2);
+  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274)))); return z > 0 ? 1 - p : p; };
+
+async function loadMeteomaticsField(variable, season) {
+  const pts = gridPoints(), param = PARAM[variable], se = seasonWindow(season);
+  const sync = (a, y) => new Date(Date.UTC(a.getUTCFullYear() + y, a.getUTCMonth(), a.getUTCDate(), 12));
+  setStatus('Meteomatics: forecast season…');
+  const fc = await seasonMeans(pts, param, se.start, se.end);
+  // climatology is the slow part and never changes for a given season: cache it in the browser
+  const ckey = ['clim2', variable, se.start.getUTCMonth(), pts.length, MM.climoYears.join('-')].join('|');
+  let sums, sq, n = MM.climoYears.length;
+  try { const c = JSON.parse(localStorage.getItem(ckey) || 'null'); if (c) { sums = Float64Array.from(c.s); sq = Float64Array.from(c.q); } } catch { /* no cache */ }
+  if (!sums) {
+    sums = new Float64Array(pts.length); sq = new Float64Array(pts.length); let k = 0;
+    for (const y of MM.climoYears) {
+      setStatus(`Meteomatics: climatology ${++k}/${MM.climoYears.length} (first run only)…`);
+      const shift = y - se.start.getUTCFullYear(), m = await seasonMeans(pts, param, sync(se.start, shift), sync(se.end, shift));
+      m.forEach((v, i) => { sums[i] += v; sq[i] += v * v; });
+    }
+    try { localStorage.setItem(ckey, JSON.stringify({ s: Array.from(sums), q: Array.from(sq) })); } catch { /* quota */ }
+  }
+  const vals = pts.map((p, i) => {
+    const mu = sums[i] / n, sd = Math.sqrt(Math.max(1e-9, sq[i] / n - mu * mu)); let z = (fc[i] - mu) / Math.max(sd, variable === 'temp' ? 0.4 : 0.15);
+    if (!Number.isFinite(z)) return 0;
+    z = Math.max(-MM.zMax, Math.min(MM.zMax, z));
+    const above = (1 - phi(0.43 - MM.skill * z)) * 100, below = phi(-0.43 - MM.skill * z) * 100, top = Math.max(above, below);
+    return top < MM.equalBelow ? 0 : (above >= below ? top : -top);
+  });
+  return scatterField(pts, vals);
+}
+// Gaussian-kernel interpolation of scattered points: a smooth surface, no polygons.
+function scatterField(pts, vals) {
+  const h = MM.radiusKm, cosd = Math.PI / 180;
   return (lon, lat) => {
-    const fx = (lon - g.lonW) / g.res, fy = (g.latN - lat) / g.res;
-    if (fx < 0 || fy < 0 || fx > nx - 1 || fy > ny - 1) return 0;
-    const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(x0 + 1, nx - 1), y1 = Math.min(y0 + 1, ny - 1);
-    const tx = fx - x0, ty = fy - y0;
-    return (v[y0 * nx + x0] * (1 - tx) + v[y0 * nx + x1] * tx) * (1 - ty) + (v[y1 * nx + x0] * (1 - tx) + v[y1 * nx + x1] * tx) * ty;
+    let sw = 0, sv = 0; const k = 111 * Math.cos(lat * cosd);
+    for (let i = 0; i < pts.length; i++) {
+      const dy = (lat - pts[i].lat) * 111; if (dy > 3 * h || dy < -3 * h) continue;
+      const dx = (lon - pts[i].lon) * k, d2 = dx * dx + dy * dy, w = Math.exp(-d2 / (2 * h * h));
+      sw += w; sv += w * vals[i];
+    }
+    return sw < 1e-4 ? 0 : sv / sw;
   };
-}
-function gaussBlur(a, nx, ny, s) {
-  const r = Math.ceil(s * 3), k = []; let sum = 0;
-  for (let i = -r; i <= r; i++) { const w = Math.exp(-(i * i) / (2 * s * s)); k.push(w); sum += w; }
-  const pass = (src, horiz) => { const out = new Float32Array(src.length);
-    for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) { let t = 0;
-      for (let i = -r; i <= r; i++) { const xx = horiz ? Math.min(nx - 1, Math.max(0, x + i)) : x, yy = horiz ? y : Math.min(ny - 1, Math.max(0, y + i)); t += src[yy * nx + xx] * k[i + r]; }
-      out[y * nx + x] = t / sum; } return out; };
-  return pass(pass(a, true), false);
 }
 
 /* ---------- field -> raster (smooth bands) ---------- */
@@ -217,7 +276,7 @@ function draw() {
   drawLegend(ctx, T, v);
 
   ctx.textAlign = 'left'; ctx.font = '400 26px "Helvetica Neue", Arial, sans-serif'; ctx.fillStyle = T.muted;
-  ctx.fillText(real ? 'Data: Meteomatics' : 'DEMO DATA – synthetic, not a forecast. Connect to Meteomatics for live data.', 40, H - 14);
+  ctx.fillText(real ? 'Experimental: anomaly of Meteomatics "mix" vs 1991-2018 climate, not a probabilistic seasonal forecast' : 'DEMO DATA – synthetic, not a forecast. Connect to Meteomatics for live data.', 40, H - 14);
 }
 
 function drawLegend(g, T, v) {          // horizontal strip along the bottom

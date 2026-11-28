@@ -24,12 +24,17 @@ Users log in with their Meteomatics MCP credentials; the token stays on the serv
 `POST /mcp`, which the server forwards (JSON-RPC `tools/call`) with the bearer token.
 Optional: `PORT`, `METEOMATICS_OAUTH_REDIRECT_URI`, `METEOMATICS_MCP_BASE`.
 
-## Wiring real seasonal data
+## How the live outlook is built (experimental)
 
-`web/outlook.js` → `MM.query` is the one place to set the seasonal product. The renderer expects a grid of
-**signed probability in percent** (above normal positive, below normal negative, |value| < 33 = equal chances).
-Replace the placeholder query with your plan's seasonal ensemble/probability parameters, or compute the
-tercile probabilities from ensemble members there.
+The account exposes no seasonal ensemble through the MCP server (only `mix`), so the map is an **anomaly outlook**:
+
+1. ~230 land points on a 2° × 2.5° grid; `mix` `t_2m` / `precip_24h` sampled every 3 days over the season.
+2. The same samples for 10 past seasons (1991–2018) give a per-point mean and standard deviation (cached in the browser after the first run, about a minute).
+3. The forecast anomaly is converted to above/below-normal probabilities with a normal assumption, a damped shift (`skill`) and a capped z-score.
+4. Probabilities are interpolated with a Gaussian kernel into a smooth field and drawn as bands.
+
+It is **not** a probabilistic seasonal forecast like NOAA's, and the map footer says so. Tunables are in `MM` in `web/outlook.js`.
+If a seasonal ensemble model becomes available, replace `loadMeteomaticsField` and keep the rest.
 
 ## Legacy
 
