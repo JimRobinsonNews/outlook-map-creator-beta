@@ -35,7 +35,7 @@ const SEASONS = (() => {            // next four 3-month windows, starting next 
 })();
 const seasonWindow = id => SEASONS.find(s => s.id === id);
 
-const state = { variable: 'temp', season: SEASONS[0].id, theme: 'light', source: 'demo', realFields: {} };
+const state = { variable: 'temp', season: SEASONS[0].id, theme: 'light', source: 'demo', realFields: {}, rev: 0 };
 const $ = s => document.querySelector(s);
 const canvas = $('#map'); canvas.width = W; canvas.height = H;
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -138,7 +138,13 @@ async function seasonMeans(pts, param, start, end, step) {
 const phi = z => { const t = 1 / (1 + 0.2316419 * Math.abs(z)), d = 0.3989423 * Math.exp(-z * z / 2);
   const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274)))); return z > 0 ? 1 - p : p; };
 
+const rawCache = {};   // variable|season|skipDays -> { pts, fc, ym }  (so the mix-weight slider needs no refetch)
 async function loadMeteomaticsField(variable, season) {
+  const rk = [variable, season, MM.skipDays].join('|');
+  if (!rawCache[rk]) rawCache[rk] = await fetchRaw(variable, season);
+  return computeField(rawCache[rk], variable, season);
+}
+async function fetchRaw(variable, season) {
   const pts = gridPoints(), param = PARAM[variable], se = seasonWindow(season), step = variable === 'temp' ? 'P3D' : 'P2D';
   const t0 = new Date(se.start.getTime() + MM.skipDays * 864e5);          // skip the weather-driven first weeks
   const sync = (a, y) => new Date(Date.UTC(a.getUTCFullYear() + y, a.getUTCMonth(), a.getUTCDate(), 12));
@@ -158,7 +164,10 @@ async function loadMeteomaticsField(variable, season) {
     }
     if (!failed) try { localStorage.setItem(ckey, JSON.stringify(ym)); } catch { /* quota */ }
   }
-  const yrs = MM.climoYears, ty = se.start.getUTCFullYear();
+  return { pts, fc, ym };
+}
+function computeField({ pts, fc, ym }, variable, season) {
+  const yrs = MM.climoYears, ty = seasonWindow(season).start.getUTCFullYear();
   const vals = pts.map((p, i) => {
     const series = yrs.map((y, j) => [y, ym[j][i]]).filter(a => Number.isFinite(a[1]));
     const base = series.filter(a => a[0] <= MM.baseMaxYear), n = base.length;
@@ -247,7 +256,7 @@ function draw() {
   const T = THEMES[state.theme], v = state.variable, season = SEASONS.find(s => s.id === state.season);
   const real = state.source === 'meteomatics' && state.realFields[v + season.id];
   const field = real || demoField(v);
-  const key = [state.source, v, season.id].join('|');
+  const key = [state.source, v, season.id, state.rev].join('|');
   if (key !== lowKey) { lowField = sampleLow(field); lowKey = key; }
 
   ctx.fillStyle = T.bg; ctx.fillRect(0, 0, W, H);
@@ -348,6 +357,10 @@ async function initAuth() {
   document.querySelectorAll('#themeGroup button').forEach(b => b.onclick = () => {
     state.theme = b.dataset.theme; document.documentElement.dataset.theme = state.theme;
     document.querySelectorAll('#themeGroup button').forEach(x => x.classList.toggle('on', x === b)); draw(); });
+  const retune = () => { state.realFields = {}; state.rev++; refresh(); };
+  $('#mixW').oninput = e => { MM.mixWeight = e.target.value / 100; $('#mixWv').textContent = MM.mixWeight.toFixed(2); retune(); };
+  $('#skipW').onchange = e => { MM.skipDays = e.target.value * 7; retune(); };
+  $('#skipW').oninput = e => { $('#skipWv').textContent = e.target.value + ' wk'; };
   $('#export').onclick = exportPng;
   logo.onload = () => draw();
   await loadGeometry(); await initAuth(); await refresh();

@@ -33,7 +33,7 @@ The account exposes no seasonal ensemble through the MCP server (only `mix`), so
 3. Expected value = trend prediction for the target year, moved halfway (`mixWeight`) toward what `mix` shows. Converted to above/below-normal probabilities with a normal assumption, a damped shift (`skill`) and a capped z-score.
 4. Probabilities are interpolated with a Gaussian kernel (400 km) into a smooth field and drawn as bands.
 
-It is **not** a probabilistic seasonal forecast like NOAA's, and the map footer says so. Tunables are in `MM` in `web/outlook.js`.
+It is **not** a probabilistic seasonal forecast like NOAA's, and the map footer says so. Two header sliders tune it live: **Skip** (weeks skipped at the start; new values refetch history once) and **Mix weight** (0 = trend only, 1 = `mix` only; instant). Other tunables are in `MM` in `web/outlook.js`.
 If a seasonal ensemble model becomes available, replace `loadMeteomaticsField` and keep the rest.
 
 ## Legacy

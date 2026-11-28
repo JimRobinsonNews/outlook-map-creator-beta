@@ -14,6 +14,9 @@
   .group { display:flex; gap:4px; }
   button, select { font:inherit; color:var(--ink); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px 12px; cursor:pointer; }
   button.on, button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .tune { display:flex; gap:6px; align-items:center; font-size:12px; color:var(--muted); }
+  .tune input { width:90px; accent-color:var(--accent); }
+  .tune b { color:var(--ink); font-weight:600; min-width:34px; display:inline-block; }
   .spacer { flex:1; }
   #status { color:var(--muted); font-size:12px; }
   main { padding:16px; display:flex; justify-content:center; }
@@ -34,6 +37,8 @@
     <button data-theme="light" class="on">Light</button>
     <button data-theme="dark">Dark</button>
   </div>
+  <label class="tune" title="Weeks of the season skipped at the start (mostly weather, not seasonal signal). Refetches history for new values.">Skip <input type="range" id="skipW" min="0" max="5" step="1" value="3"><b id="skipWv">3 wk</b></label>
+  <label class="tune" title="0 = trend only, 1 = trust Meteomatics mix fully">Mix weight <input type="range" id="mixW" min="0" max="100" step="5" value="50"><b id="mixWv">0.50</b></label>
   <span class="spacer"></span>
   <span id="status"></span>
   <button id="connect" class="primary">Connect to Meteomatics</button>
