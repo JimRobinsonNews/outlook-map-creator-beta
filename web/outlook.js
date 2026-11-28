@@ -87,7 +87,8 @@ function demoField(variable) { return DEMO[variable]; }
  *   anomaly z = (forecast - mean) / sd  ->  tercile probabilities under a normal assumption,
  *   with the forecast shift damped by SKILL (we don't claim more skill than we have).
  * Output is the same signed-percent field the demo uses, interpolated smoothly between grid points. */
-const MM = { stepLat: 2, stepLon: 2.5, batch: 60, climoYears: [1991, 1994, 1997, 2000, 2003, 2006, 2009, 2012, 2015, 2018], skill: 0.4, zMax: 2.5, equalBelow: 38, radiusKm: 300 };
+const MM = { stepLat: 2, stepLon: 2.5, batch: 60, climoYears: [1991,1993,1995,1997,1999,2001,2003,2005,2007,2009,2011,2013,2015,2017,2019,2021,2023,2025], baseMaxYear: 2020,
+  skipDays: 21, mixWeight: 0.5, skill: 0.4, zMax: 2.5, equalBelow: 38, radiusKm: 400 };
 const PARAM = { temp: 't_2m:C', precip: 'precip_24h:mm' };
 let gridPts = null;
 function gridPoints() {
@@ -102,9 +103,9 @@ function gridPoints() {
   return gridPts;
 }
 const iso = d => d.toISOString().replace('.000Z', 'Z');
-async function mcpCall(name, args, tries = 3) {
+async function mcpCall(name, args, tries = 4) {
   for (let attempt = 1; ; attempt++) {
-    const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 30000);
+    const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 60000);
     try {
       const r = await fetch('/mcp', { method: 'POST', signal: ac.signal, headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
@@ -120,7 +121,7 @@ async function mcpCall(name, args, tries = 3) {
   }
 }
 // mean over the season's samples for every grid point (batched, a few in parallel)
-async function seasonMeans(pts, param, start, end) {
+async function seasonMeans(pts, param, start, end, step) {
   const out = new Array(pts.length), jobs = [];
   for (let i = 0; i < pts.length; i += MM.batch) jobs.push(i);
   let next = 0;
@@ -128,7 +129,7 @@ async function seasonMeans(pts, param, start, end) {
     while (next < jobs.length) {
       const i = jobs[next++], slice = pts.slice(i, i + MM.batch);
       const rows = await mcpCall('get_weather_for_locations', { locations: slice.map((p, k) => ({ name: 'p' + (i + k), lat: p.lat, lon: p.lon })),
-        parameters: param, model: 'mix', starttime: iso(start), endtime: iso(end), interval: 'P3D' });
+        parameters: param, model: 'mix', starttime: iso(start), endtime: iso(end), interval: step });
       rows.forEach((v, k) => { out[i + k] = v.length ? v.reduce((a, b) => a + b, 0) / v.length : NaN; });
     }
   }));
@@ -138,26 +139,36 @@ const phi = z => { const t = 1 / (1 + 0.2316419 * Math.abs(z)), d = 0.3989423 * 
   const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274)))); return z > 0 ? 1 - p : p; };
 
 async function loadMeteomaticsField(variable, season) {
-  const pts = gridPoints(), param = PARAM[variable], se = seasonWindow(season);
+  const pts = gridPoints(), param = PARAM[variable], se = seasonWindow(season), step = variable === 'temp' ? 'P3D' : 'P2D';
+  const t0 = new Date(se.start.getTime() + MM.skipDays * 864e5);          // skip the weather-driven first weeks
   const sync = (a, y) => new Date(Date.UTC(a.getUTCFullYear() + y, a.getUTCMonth(), a.getUTCDate(), 12));
   setStatus('Meteomatics: forecast season…');
-  const fc = await seasonMeans(pts, param, se.start, se.end);
-  // climatology is the slow part and never changes for a given season: cache it in the browser
-  const ckey = ['clim2', variable, se.start.getUTCMonth(), pts.length, MM.climoYears.join('-')].join('|');
-  let sums, sq, n = MM.climoYears.length;
-  try { const c = JSON.parse(localStorage.getItem(ckey) || 'null'); if (c) { sums = Float64Array.from(c.s); sq = Float64Array.from(c.q); } } catch { /* no cache */ }
-  if (!sums) {
-    sums = new Float64Array(pts.length); sq = new Float64Array(pts.length); let k = 0;
+  const fc = await seasonMeans(pts, param, t0, se.end, step);
+  // per-year seasonal means for the same dates in past years (slow part, cached in the browser)
+  const ckey = ['clim3', variable, se.start.getUTCMonth(), pts.length, MM.skipDays, MM.climoYears.join('-')].join('|');
+  let ym = null;
+  try { ym = JSON.parse(localStorage.getItem(ckey) || 'null'); } catch { /* no cache */ }
+  if (!ym) {
+    ym = []; let k = 0, failed = 0;
     for (const y of MM.climoYears) {
       setStatus(`Meteomatics: climatology ${++k}/${MM.climoYears.length} (first run only)…`);
-      const shift = y - se.start.getUTCFullYear(), m = await seasonMeans(pts, param, sync(se.start, shift), sync(se.end, shift));
-      m.forEach((v, i) => { sums[i] += v; sq[i] += v * v; });
+      const shift = y - se.start.getUTCFullYear();
+      try { ym.push(await seasonMeans(pts, param, sync(t0, shift), sync(se.end, shift), step)); }
+      catch (e) { if (e.fatal) throw e; failed++; ym.push(pts.map(() => NaN)); console.warn('climatology year skipped', y, e); }
     }
-    try { localStorage.setItem(ckey, JSON.stringify({ s: Array.from(sums), q: Array.from(sq) })); } catch { /* quota */ }
+    if (!failed) try { localStorage.setItem(ckey, JSON.stringify(ym)); } catch { /* quota */ }
   }
+  const yrs = MM.climoYears, ty = se.start.getUTCFullYear();
   const vals = pts.map((p, i) => {
-    const mu = sums[i] / n, sd = Math.sqrt(Math.max(1e-9, sq[i] / n - mu * mu)); let z = (fc[i] - mu) / Math.max(sd, variable === 'temp' ? 0.4 : 0.15);
-    if (!Number.isFinite(z)) return 0;
+    const series = yrs.map((y, j) => [y, ym[j][i]]).filter(a => Number.isFinite(a[1]));
+    const base = series.filter(a => a[0] <= MM.baseMaxYear), n = base.length;
+    if (n < 5 || !Number.isFinite(fc[i])) return 0;
+    const mu = base.reduce((a, b) => a + b[1], 0) / n, sd = Math.sqrt(base.reduce((a, b) => a + (b[1] - mu) ** 2, 0) / n);
+    // linear trend over all years -> expected value for the target year (what NOAA calls the trend component)
+    const mx = series.reduce((a, b) => a + b[0], 0) / series.length, my = series.reduce((a, b) => a + b[1], 0) / series.length;
+    const sxx = series.reduce((a, b) => a + (b[0] - mx) ** 2, 0), slope = sxx ? series.reduce((a, b) => a + (b[0] - mx) * (b[1] - my), 0) / sxx : 0;
+    const trendPred = my + slope * (ty - mx), expect = trendPred + MM.mixWeight * (fc[i] - trendPred);
+    let z = (expect - mu) / Math.max(sd, variable === 'temp' ? 0.4 : 0.15);
     z = Math.max(-MM.zMax, Math.min(MM.zMax, z));
     const above = (1 - phi(0.43 - MM.skill * z)) * 100, below = phi(-0.43 - MM.skill * z) * 100, top = Math.max(above, below);
     return top < MM.equalBelow ? 0 : (above >= below ? top : -top);
@@ -276,7 +287,7 @@ function draw() {
   drawLegend(ctx, T, v);
 
   ctx.textAlign = 'left'; ctx.font = '400 26px "Helvetica Neue", Arial, sans-serif'; ctx.fillStyle = T.muted;
-  ctx.fillText(real ? 'Experimental: anomaly of Meteomatics "mix" vs 1991-2018 climate, not a probabilistic seasonal forecast' : 'DEMO DATA – synthetic, not a forecast. Connect to Meteomatics for live data.', 40, H - 14);
+  ctx.fillText(real ? 'Experimental: trend + Meteomatics "mix" vs 1991-2020 climate, not a probabilistic seasonal forecast' : 'DEMO DATA – synthetic, not a forecast. Connect to Meteomatics for live data.', 40, H - 14);
 }
 
 function drawLegend(g, T, v) {          // horizontal strip along the bottom
